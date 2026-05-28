@@ -1,0 +1,268 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation stack for automated periodic refresh of specific databases
+  on a test Aurora cluster from a production read-only endpoint.
+  Runs as an ECS Fargate task triggered by EventBridge, with no timeout
+  constraints beyond the task itself.
+
+Parameters:
+  ProductionSecretArn:
+    Type: String
+    Description: >
+      Secrets Manager ARN for production cluster credentials.
+      MUST point to a read-only endpoint (cluster-ro-) secret.
+
+  TestSecretArn:
+    Type: String
+    Description: Secrets Manager ARN for test cluster credentials
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC where both RDS clusters reside
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets with RDS access
+
+  Databases:
+    Type: String
+    Default: "myapp,myapp_reporting"
+    Description: Comma-separated list of databases to refresh
+
+  ScheduleExpression:
+    Type: String
+    Default: "cron(0 2 ? * SUN *)"
+    Description: EventBridge cron expression for the refresh schedule
+
+  TaskCpu:
+    Type: String
+    Default: "1024"
+    Description: Fargate task CPU units (1024 = 1 vCPU)
+
+  TaskMemory:
+    Type: String
+    Default: "2048"
+    Description: Fargate task memory in MB
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    Description: CloudWatch log retention in days
+
+  RefreshMinAcu:
+    Type: String
+    Default: "16"
+    Description: Minimum ACU to set on test cluster during refresh (restored after)
+
+  ImageUri:
+    Type: String
+    Description: ECR image URI for the Fargate container
+
+  # Add one parameter per database that uses AES-encrypted PII columns.
+  # Each parameter should hold the Secrets Manager ARN for that database's
+  # encryption key, and must match the corresponding entry in
+  # column_registry.ENCRYPTION_KEY_ENV_VARS.
+  #
+  # Example:
+  #   MyAppEncKeyArn:
+  #     Type: String
+  #     Description: Secrets Manager ARN for myapp database encryption key
+
+Resources:
+
+  # --- ECS Cluster ---
+  RefreshCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: db-refresh
+
+  # --- CloudWatch Log Group ---
+  RefreshLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/db-refresh
+      RetentionInDays: !Ref LogRetentionDays
+
+  # --- SNS Topic ---
+  RefreshSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: db-refresh-notifications
+
+  # --- Security Group ---
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VpcId
+      GroupDescription: Security group for db-refresh Fargate task
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  # --- IAM: Task Execution Role (ECS agent pulls image, writes logs) ---
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # --- IAM: Task Role (what the container code can do) ---
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RefreshTaskPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ProductionSecretArn
+                  - !Ref TestSecretArn
+                  # Add ARNs for any encryption key secrets here
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Ref RefreshSNSTopic
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBClusters
+                  - rds:ModifyDBCluster
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:*"
+
+  # --- ECS Task Definition ---
+  RefreshTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: db-refresh
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: db-refresh
+          Image: !Ref ImageUri
+          Essential: true
+          Environment:
+            - Name: PRODUCTION_SECRET_ARN
+              Value: !Ref ProductionSecretArn
+            - Name: TEST_SECRET_ARN
+              Value: !Ref TestSecretArn
+            - Name: SNS_TOPIC_ARN
+              Value: !Ref RefreshSNSTopic
+            - Name: DATABASES
+              Value: !Ref Databases
+            - Name: REFRESH_MIN_ACU
+              Value: !Ref RefreshMinAcu
+            # Add environment variables for encryption key ARNs here.
+            # The variable names must match column_registry.ENCRYPTION_KEY_ENV_VARS.
+            # Example:
+            #   - Name: MYAPP_ENC_KEY_ARN
+            #     Value: !Ref MyAppEncKeyArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref RefreshLogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: refresh
+
+  # --- IAM: EventBridge role to run ECS tasks ---
+  EventBridgeEcsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunEcsTask
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecs:RunTask
+                Resource:
+                  - !Ref RefreshTaskDefinition
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+
+  # --- EventBridge Schedule Rule ---
+  RefreshScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: !Ref ScheduleExpression
+      State: DISABLED
+      Targets:
+        - Arn: !GetAtt RefreshCluster.Arn
+          Id: RefreshFargateTarget
+          RoleArn: !GetAtt EventBridgeEcsRole.Arn
+          EcsParameters:
+            TaskDefinitionArn: !Ref RefreshTaskDefinition
+            TaskCount: 1
+            LaunchType: FARGATE
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                Subnets: !Ref SubnetIds
+                SecurityGroups:
+                  - !Ref TaskSecurityGroup
+                AssignPublicIp: ENABLED
+
+Outputs:
+  ClusterName:
+    Value: !Ref RefreshCluster
+    Description: ECS cluster name
+
+  TaskDefinitionArn:
+    Value: !Ref RefreshTaskDefinition
+    Description: ECS task definition ARN
+
+  LogGroupName:
+    Value: !Ref RefreshLogGroup
+    Description: CloudWatch log group name
+
+  SNSTopicArn:
+    Value: !Ref RefreshSNSTopic
+    Description: SNS topic ARN for subscribing
+
+  ScheduleRuleArn:
+    Value: !GetAtt RefreshScheduleRule.Arn
+    Description: EventBridge rule ARN
+
+  TaskSecurityGroupId:
+    Value: !Ref TaskSecurityGroup
+    Description: Security group ID for post-deploy networking setup
